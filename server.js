@@ -551,13 +551,18 @@ const mergeExpenses = (existingList = [], incomingList = [], deletedIds = []) =>
   return merged;
 };
 
-// Initialize Shadow Telegram Bot Service (Accessible across entire backend)
+// Initialize Shadow Telegram Bot Service (Disabled by default until explicitly enabled via ENABLE_TELEGRAM_BOT=true)
+const TELEGRAM_BOT_ENABLED = process.env.ENABLE_TELEGRAM_BOT === 'true';
 const { initTelegramBot } = require('./telegramBot');
 let telegramBot = null;
-try {
-  telegramBot = initTelegramBot({ User, io, mergeExpenses, botToken: process.env.TELEGRAM_BOT_TOKEN, sendPushToUser });
-} catch (tgInitErr) {
-  console.warn('[Telegram Bot Init Warning]:', tgInitErr.message);
+if (TELEGRAM_BOT_ENABLED) {
+  try {
+    telegramBot = initTelegramBot({ User, io, mergeExpenses, botToken: process.env.TELEGRAM_BOT_TOKEN, sendPushToUser });
+  } catch (tgInitErr) {
+    console.warn('[Telegram Bot Init Warning]:', tgInitErr.message);
+  }
+} else {
+  console.log('[Telegram Bot] Disabled (skipping bot listener & all Telegram notifications).');
 }
 
 app.post('/api/user/sync-data', async (req, res) => {
@@ -1234,27 +1239,29 @@ async function dispatchDailyNotesScheduler(slot, targetEmailOverride = null) {
       const sortedNotes = [...pinnedNotes, ...regularNotes];
       const pinnedCount = pinnedNotes.length;
 
-      // CHANNEL 1: Telegram Bot Auto-Send
+      // CHANNEL 1: Telegram Bot Auto-Send (Disabled unless TELEGRAM_BOT_ENABLED=true)
       let tgSent = false;
-      let targetChatId = u.telegramChatId;
-      if (!targetChatId) {
-        const cmdr = await User.findOne({ telegramChatId: { $exists: true, $ne: '' } });
-        if (cmdr) targetChatId = cmdr.telegramChatId;
-      }
-      if (!targetChatId && (u.email === 'sataparahetkumar@gmail.com' || u.email === 'sataparahetkumar786@gmail.com')) {
-        targetChatId = '1418347247'; // User's confirmed Telegram ID
-      }
+      if (TELEGRAM_BOT_ENABLED && telegramBot && telegramBot.sendAlert) {
+        let targetChatId = u.telegramChatId;
+        if (!targetChatId) {
+          const cmdr = await User.findOne({ telegramChatId: { $exists: true, $ne: '' } });
+          if (cmdr) targetChatId = cmdr.telegramChatId;
+        }
+        if (!targetChatId && (u.email === 'sataparahetkumar@gmail.com' || u.email === 'sataparahetkumar786@gmail.com')) {
+          targetChatId = '1418347247'; // User's confirmed Telegram ID
+        }
 
-      if (telegramBot && telegramBot.sendAlert && targetChatId) {
-        try {
-          const tgChunks = formatNotesForTelegram(sortedNotes, slot);
-          for (const chunk of tgChunks) {
-            await telegramBot.sendAlert(targetChatId, chunk);
+        if (targetChatId) {
+          try {
+            const tgChunks = formatNotesForTelegram(sortedNotes, slot);
+            for (const chunk of tgChunks) {
+              await telegramBot.sendAlert(targetChatId, chunk);
+            }
+            tgSent = true;
+            console.log(`[3x Daily Scheduler] Successfully dispatched Telegram notes to chat ${targetChatId} for [${slot}]`);
+          } catch (tgErr) {
+            console.warn(`[3x Daily Scheduler] Telegram dispatch error for ${targetChatId}:`, tgErr.message);
           }
-          tgSent = true;
-          console.log(`[3x Daily Scheduler] Successfully dispatched Telegram notes to chat ${targetChatId} for [${slot}]`);
-        } catch (tgErr) {
-          console.warn(`[3x Daily Scheduler] Telegram dispatch error for ${targetChatId}:`, tgErr.message);
         }
       }
 
@@ -1376,7 +1383,7 @@ async function checkAndDispatch3xSlots() {
 
       if (!alreadySent) {
         sentEmailSlotsToday.add(dispatchKey);
-        console.log(`[3x Catch-Up Trigger] Slot [${slot}] is due for ${dateKey}. Dispatching now across Telegram, Mobile Push & Email...`);
+        console.log(`[3x Catch-Up Trigger] Slot [${slot}] is due for ${dateKey}. Dispatching now across Mobile Push & Email${TELEGRAM_BOT_ENABLED ? ' (+ Telegram)' : ''}...`);
         const results = await dispatchDailyNotesScheduler(slot);
         if (mongoose.connection.readyState === 1) {
           try {
@@ -1715,10 +1722,12 @@ setInterval(async () => {
           });
         }
 
-        // 3. Send Instant Telegram Alert
-        const tgId = u.telegramChatId || '1418347247';
-        if (telegramBot && telegramBot.sendAlert && tgId) {
-          telegramBot.sendAlert(tgId, `⏰ <b>SHADOW REMINDER ALERT</b>\n\n📌 <b>Task:</b> ${rem.task}\n🕒 <b>Time:</b> ${rem.time} IST\n\n<i>Tap system notification or open app to view!</i>`);
+        // 3. Send Instant Telegram Alert (Only when Telegram Bot is enabled)
+        if (TELEGRAM_BOT_ENABLED && telegramBot && telegramBot.sendAlert) {
+          const tgId = u.telegramChatId || '1418347247';
+          if (tgId) {
+            telegramBot.sendAlert(tgId, `⏰ <b>SHADOW REMINDER ALERT</b>\n\n📌 <b>Task:</b> ${rem.task}\n🕒 <b>Time:</b> ${rem.time} IST\n\n<i>Tap system notification or open app to view!</i>`);
+          }
         }
       }
     }
