@@ -1782,6 +1782,44 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+async function resolveNumericChatId(rawChatId, botToken, fallbackUserDoc = null) {
+  const raw = String(rawChatId || '').trim();
+  if (/^-?\d+$/.test(raw)) return raw;
+
+  const cleanUsername = raw.replace(/^@/, '').trim().toLowerCase();
+  if (cleanUsername && mongoose.connection.readyState === 1) {
+    try {
+      const matchedUser = await User.findOne({
+        telegramUsername: new RegExp(`^${cleanUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+        telegramChatId: { $regex: /^-?\d+$/ }
+      }).lean();
+      if (matchedUser?.telegramChatId) return String(matchedUser.telegramChatId).trim();
+    } catch {}
+  }
+
+  // Try Telegram getUpdates if the user sent /start to this bot recently
+  if (cleanUsername && botToken) {
+    try {
+      const updRes = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates?limit=30`);
+      const updData = await updRes.json();
+      if (updData?.ok && Array.isArray(updData.result)) {
+        for (let i = updData.result.length - 1; i >= 0; i--) {
+          const msg = updData.result[i]?.message;
+          const uname = (msg?.from?.username || msg?.chat?.username || '').toLowerCase();
+          if (uname === cleanUsername && msg?.chat?.id) {
+            return String(msg.chat.id);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (fallbackUserDoc?.telegramChatId && /^-?\d+$/.test(String(fallbackUserDoc.telegramChatId).trim())) {
+    return String(fallbackUserDoc.telegramChatId).trim();
+  }
+  return '1418347247';
+}
+
 async function resolveTelegramSettings(userEmail) {
   const email = canonicalEmail(userEmail || MASTER_EMAIL);
   let cfg = null;
@@ -1793,7 +1831,7 @@ async function resolveTelegramSettings(userEmail) {
     : null;
 
   const botToken = (cfg?.customBotToken || process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = String(cfg?.chatId || userDoc?.telegramChatId || '1418347247').trim();
+  const chatId = await resolveNumericChatId(cfg?.chatId || userDoc?.telegramChatId || '1418347247', botToken, userDoc);
   const senderName = String(cfg?.senderName || '').trim();
   return { email, botToken, chatId, senderName, usingCustomToken: Boolean(cfg?.customBotToken) };
 }
@@ -1822,13 +1860,15 @@ app.post('/api/telegram/config', async (req, res) => {
       return res.status(503).json({ success: false, error: 'Database connecting. Please retry.' });
     }
     const email = canonicalEmail(req.body?.email || MASTER_EMAIL);
-    const chatId = String(req.body?.chatId || '').trim();
+    const rawChatId = String(req.body?.chatId || '').trim();
     const senderName = String(req.body?.senderName || '').trim();
     const customBotToken = req.body?.customBotToken !== undefined ? String(req.body.customBotToken).trim() : undefined;
 
     const existing = await TelegramConfig.findOne({ userEmail: email });
     const nextToken = customBotToken !== undefined ? customBotToken : (existing?.customBotToken || '');
     const effectiveToken = nextToken || process.env.TELEGRAM_BOT_TOKEN || '';
+    const userDoc = await User.findOne({ email }).lean().catch(() => null);
+    const resolvedChatId = rawChatId ? await resolveNumericChatId(rawChatId, effectiveToken, userDoc) : '';
 
     if (effectiveToken && senderName) {
       try {
@@ -1843,7 +1883,7 @@ app.post('/api/telegram/config', async (req, res) => {
       {
         $set: {
           userEmail: email,
-          ...(chatId ? { chatId } : {}),
+          ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
           senderName,
           ...(customBotToken !== undefined ? { customBotToken } : {}),
           updatedAt: new Date()
@@ -1924,6 +1964,10 @@ app.post('/api/telegram/schedule', async (req, res) => {
     }
 
     const cleanEmail = canonicalEmail(email || MASTER_EMAIL);
+    const settings = await resolveTelegramSettings(cleanEmail);
+    const resolvedTargetChatId = targetChatId
+      ? await resolveNumericChatId(targetChatId, settings.botToken)
+      : settings.chatId;
     const effectiveMode = scheduleType === 'manual' ? 'once' : (sendMode === 'repeat' ? 'repeat' : 'once');
     const nextRunAt = sendImmediately ? new Date() : computeNextRunDate(scheduleType, manualRunAt);
 
@@ -1934,7 +1978,7 @@ app.post('/api/telegram/schedule', async (req, res) => {
       mediaBase64: mediaBase64 || '',
       mediaMime: mediaMime || '',
       mediaName: mediaName || '',
-      targetChatId: String(targetChatId || '').trim(),
+      targetChatId: resolvedTargetChatId,
       senderName: String(senderName || '').trim(),
       scheduleType,
       sendMode: effectiveMode,
@@ -1955,9 +1999,10 @@ app.post('/api/telegram/schedule/:id/send-now', async (req, res) => {
     if (!job) return res.status(404).json({ success: false, error: 'Scheduled item not found.' });
 
     const settings = await resolveTelegramSettings(job.userEmail);
+    const numericChatId = await resolveNumericChatId(job.targetChatId || settings.chatId, settings.botToken);
     await sendTelegramPersonalMessage({
       botToken: settings.botToken,
-      chatId: job.targetChatId || settings.chatId,
+      chatId: numericChatId,
       text: job.text,
       mediaBase64: job.mediaBase64,
       mediaMime: job.mediaMime,
@@ -2016,9 +2061,10 @@ setInterval(async () => {
 
       try {
         const settings = await resolveTelegramSettings(job.userEmail);
+        const numericChatId = await resolveNumericChatId(job.targetChatId || settings.chatId, settings.botToken);
         await sendTelegramPersonalMessage({
           botToken: settings.botToken,
-          chatId: job.targetChatId || settings.chatId,
+          chatId: numericChatId,
           text: job.text,
           mediaBase64: job.mediaBase64,
           mediaMime: job.mediaMime,
