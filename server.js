@@ -139,7 +139,7 @@ const TelegramConfig = mongoose.models.TelegramConfig || mongoose.model('Telegra
 // Scheduled Photo / Video / Text -> Telegram Personal DM Delivery Queue (Atomic single-fire lock)
 const telegramScheduleSchema = new mongoose.Schema({
   userEmail: { type: String, default: MASTER_EMAIL, index: true },
-  type: { type: String, enum: ['camera', 'upload', 'text'], default: 'camera' },
+  type: { type: String, enum: ['camera', 'upload', 'text', 'checklist'], default: 'camera' },
   text: { type: String, default: '' },
   mediaBase64: { type: String, default: '' },
   mediaMime: { type: String, default: '' },
