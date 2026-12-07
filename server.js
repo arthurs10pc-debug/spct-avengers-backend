@@ -126,6 +126,39 @@ const pushSubscriptionSchema = new mongoose.Schema({
 const PushSubscription = mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
 const memoryPushSubscriptions = [];
 
+// Persistent Encrypted WhatsApp Session State (No repeated QR logins needed)
+const whatsAppAuthSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  sessionId: { type: String, default: 'primary', index: true },
+  data: { type: String, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+const WhatsAppAuth = mongoose.models.WhatsAppAuth || mongoose.model('WhatsAppAuth', whatsAppAuthSchema);
+
+// Scheduled Photo / Video / Text -> WhatsApp Delivery Queue (Atomic single-fire lock)
+const whatsAppScheduleSchema = new mongoose.Schema({
+  userEmail: { type: String, default: MASTER_EMAIL, index: true },
+  type: { type: String, enum: ['camera', 'upload', 'text'], default: 'camera' },
+  text: { type: String, default: '' },
+  mediaBase64: { type: String, default: '' },
+  mediaMime: { type: String, default: '' },
+  mediaName: { type: String, default: '' },
+  targetPhone: { type: String, default: '' },
+  scheduleType: { type: String, enum: ['every_min', 'every_hour', 'every_day', 'manual'], required: true },
+  sendMode: { type: String, enum: ['once', 'repeat'], default: 'once' },
+  nextRunAt: { type: Date, required: true, index: true },
+  status: { type: String, enum: ['pending', 'processing', 'sent', 'failed'], default: 'pending', index: true },
+  lockedAt: { type: Date, default: null },
+  sentCount: { type: Number, default: 0 },
+  lastSentAt: { type: Date, default: null },
+  lastError: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now }
+});
+const WhatsAppSchedule = mongoose.models.WhatsAppSchedule || mongoose.model('WhatsAppSchedule', whatsAppScheduleSchema);
+
+const { initWhatsAppBridge } = require('./services/whatsappBridge');
+const whatsappBridge = initWhatsAppBridge({ mongoose, WhatsAppAuth, io });
+
 // Initialize WebPush with persistent VAPID keys
 const webpush = require('web-push');
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "BCZciGguygWCVwiqZmcDVMq1h6YpNV45cAo3EqO3Q0neCODS2x46Lecz1c-1Qkz4jo03drJgAYLV7P_Hf15nexM";
@@ -1735,6 +1768,237 @@ setInterval(async () => {
     console.error("[Watcher Push Ticker Error]:", err.message);
   }
 }, 30000);
+
+// =========================================================================
+// WHATSAPP WEB BRIDGE & SCHEDULED PHOTO / TEXT DISPATCHER (100% Free & Safe)
+// =========================================================================
+app.get('/api/health', (req, res) => {
+  return res.json({
+    ok: true,
+    uptime: Math.round(process.uptime()),
+    dbReady: mongoose.connection.readyState === 1,
+    whatsapp: whatsappBridge.getStatus()
+  });
+});
+
+app.get('/api/whatsapp/status', (req, res) => {
+  return res.json({ success: true, ...whatsappBridge.getStatus() });
+});
+
+app.post('/api/whatsapp/connect', async (req, res) => {
+  try {
+    const forceNewQr = Boolean(req.body?.forceNewQr);
+    const st = await whatsappBridge.connect({ forceNewQr });
+    return res.json({ success: true, ...st });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/logout', async (req, res) => {
+  try {
+    const st = await whatsappBridge.logout();
+    return res.json({ success: true, ...st });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+function computeNextRunDate(scheduleType, manualRunAt) {
+  const nowMs = Date.now();
+  if (scheduleType === 'every_min') return new Date(nowMs + 60 * 1000);
+  if (scheduleType === 'every_hour') return new Date(nowMs + 60 * 60 * 1000);
+  if (scheduleType === 'every_day') return new Date(nowMs + 24 * 60 * 60 * 1000);
+  if (scheduleType === 'manual' && manualRunAt) {
+    const parsed = new Date(manualRunAt);
+    if (!isNaN(parsed.getTime())) return parsed;
+  }
+  return new Date(nowMs + 60 * 1000);
+}
+
+app.get('/api/whatsapp/schedules', async (req, res) => {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.json({ success: true, items: [] });
+    }
+    const email = canonicalEmail(req.query.email || MASTER_EMAIL);
+    const items = await WhatsAppSchedule.find({ userEmail: email })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    return res.json({ success: true, items });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/schedule', async (req, res) => {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ success: false, error: 'Database connecting. Please retry in a second.' });
+    }
+    const {
+      email,
+      type = 'camera',
+      text = '',
+      mediaBase64 = '',
+      mediaMime = '',
+      mediaName = '',
+      targetPhone = '',
+      scheduleType = 'manual',
+      sendMode = 'once',
+      manualRunAt = null,
+      sendImmediately = false
+    } = req.body || {};
+
+    if (!String(text || '').trim() && !mediaBase64) {
+      return res.status(400).json({ success: false, error: 'Please capture/upload media or write text.' });
+    }
+
+    if (mediaBase64 && mediaBase64.length > 16 * 1024 * 1024) {
+      return res.status(413).json({ success: false, error: 'Media too large. Please keep under 12 MB.' });
+    }
+
+    const cleanEmail = canonicalEmail(email || MASTER_EMAIL);
+    const effectiveMode = scheduleType === 'manual' ? 'once' : (sendMode === 'repeat' ? 'repeat' : 'once');
+    const nextRunAt = sendImmediately ? new Date() : computeNextRunDate(scheduleType, manualRunAt);
+
+    const doc = await WhatsAppSchedule.create({
+      userEmail: cleanEmail,
+      type,
+      text: String(text || '').trim(),
+      mediaBase64: mediaBase64 || '',
+      mediaMime: mediaMime || '',
+      mediaName: mediaName || '',
+      targetPhone: String(targetPhone || '').replace(/[^0-9+]/g, ''),
+      scheduleType,
+      sendMode: effectiveMode,
+      nextRunAt,
+      status: 'pending'
+    });
+
+    io.emit('whatsapp_schedule_updated', { action: 'created', id: doc._id });
+    return res.json({ success: true, item: doc });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/schedule/:id/send-now', async (req, res) => {
+  try {
+    const job = await WhatsAppSchedule.findById(req.params.id);
+    if (!job) return res.status(404).json({ success: false, error: 'Scheduled item not found.' });
+
+    const delivery = await whatsappBridge.sendScheduledMessage({
+      targetPhone: job.targetPhone,
+      text: job.text,
+      mediaBase64: job.mediaBase64,
+      mediaMime: job.mediaMime,
+      mediaName: job.mediaName
+    });
+
+    job.sentCount = (job.sentCount || 0) + 1;
+    job.lastSentAt = new Date();
+    job.lastError = '';
+    if (job.sendMode === 'once' || job.scheduleType === 'manual') {
+      job.status = 'sent';
+    } else {
+      job.nextRunAt = computeNextRunDate(job.scheduleType);
+      job.status = 'pending';
+    }
+    await job.save();
+    io.emit('whatsapp_schedule_updated', { action: 'sent', id: job._id });
+    return res.json({ success: true, delivery, item: job });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/whatsapp/schedule/:id', async (req, res) => {
+  try {
+    await WhatsAppSchedule.findByIdAndDelete(req.params.id);
+    io.emit('whatsapp_schedule_updated', { action: 'deleted', id: req.params.id });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Atomic 10-second WhatsApp Schedule Dispatcher (Prevents duplicates & paces safely)
+let waTickerRunning = false;
+setInterval(async () => {
+  if (waTickerRunning) return;
+  if (mongoose.connection.readyState !== 1) return;
+  if (!whatsappBridge.isConnected()) return;
+
+  waTickerRunning = true;
+  try {
+    const now = new Date();
+    // Recover stale 'processing' locks older than 2 minutes (e.g., server restarted mid-send)
+    await WhatsAppSchedule.updateMany(
+      { status: 'processing', lockedAt: { $lt: new Date(now.getTime() - 120000) } },
+      { $set: { status: 'pending', lockedAt: null } }
+    );
+
+    // Process up to 5 due items per tick with safe 1.8s spacing
+    for (let i = 0; i < 5; i++) {
+      if (!whatsappBridge.isConnected()) break;
+      const job = await WhatsAppSchedule.findOneAndUpdate(
+        { status: 'pending', nextRunAt: { $lte: now } },
+        { $set: { status: 'processing', lockedAt: new Date() } },
+        { sort: { nextRunAt: 1 }, returnDocument: 'after' }
+      );
+      if (!job) break;
+
+      try {
+        await whatsappBridge.sendScheduledMessage({
+          targetPhone: job.targetPhone,
+          text: job.text,
+          mediaBase64: job.mediaBase64,
+          mediaMime: job.mediaMime,
+          mediaName: job.mediaName
+        });
+
+        const sentAt = new Date();
+        const isOneTime = job.sendMode === 'once' || job.scheduleType === 'manual';
+        await WhatsAppSchedule.updateOne(
+          { _id: job._id },
+          {
+            $set: {
+              status: isOneTime ? 'sent' : 'pending',
+              nextRunAt: isOneTime ? job.nextRunAt : computeNextRunDate(job.scheduleType),
+              lockedAt: null,
+              lastSentAt: sentAt,
+              lastError: ''
+            },
+            $inc: { sentCount: 1 }
+          }
+        );
+        console.log(`[WhatsApp Scheduler] Dispatched job ${job._id} (${job.scheduleType}, mode=${job.sendMode})`);
+        io.emit('whatsapp_schedule_updated', { action: 'sent', id: job._id });
+      } catch (sendErr) {
+        console.warn(`[WhatsApp Scheduler] Send error for job ${job._id}:`, sendErr.message);
+        await WhatsAppSchedule.updateOne(
+          { _id: job._id },
+          {
+            $set: {
+              status: 'failed',
+              lockedAt: null,
+              lastError: sendErr.message
+            }
+          }
+        );
+        io.emit('whatsapp_schedule_updated', { action: 'failed', id: job._id });
+      }
+
+      await new Promise((r) => setTimeout(r, 1800));
+    }
+  } catch (err) {
+    console.warn('[WhatsApp Scheduler Loop Error]:', err.message);
+  } finally {
+    waTickerRunning = false;
+  }
+}, 10000);
 
 const PORT = process.env.PORT || 5001;
 server.listen(PORT, () => {
