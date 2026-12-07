@@ -1922,14 +1922,20 @@ function computeNextRunDate(scheduleType, manualRunAt) {
 app.get('/api/telegram/schedules', async (req, res) => {
   try {
     if (mongoose.connection.readyState !== 1) {
-      return res.json({ success: true, items: [] });
+      return res.json({ success: true, items: [], summary: { total: 0, pending: 0, sent: 0, failed: 0 } });
     }
     const email = canonicalEmail(req.query.email || MASTER_EMAIL);
     const items = await TelegramSchedule.find({ userEmail: email })
       .sort({ createdAt: -1 })
-      .limit(50)
+      .limit(500)
       .lean();
-    return res.json({ success: true, items });
+    const summary = {
+      total: items.length,
+      pending: items.filter((i) => i.status === 'pending' || i.status === 'processing').length,
+      sent: items.filter((i) => i.status === 'sent').length,
+      failed: items.filter((i) => i.status === 'failed').length
+    };
+    return res.json({ success: true, items, summary });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
