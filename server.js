@@ -126,24 +126,26 @@ const pushSubscriptionSchema = new mongoose.Schema({
 const PushSubscription = mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
 const memoryPushSubscriptions = [];
 
-// Persistent Encrypted WhatsApp Session State (No repeated QR logins needed)
-const whatsAppAuthSchema = new mongoose.Schema({
-  _id: { type: String, required: true },
-  sessionId: { type: String, default: 'primary', index: true },
-  data: { type: String, required: true },
+// User Telegram Personal Message Config (Custom Sender Name / Optional Custom Bot Token / Chat ID)
+const telegramConfigSchema = new mongoose.Schema({
+  userEmail: { type: String, required: true, unique: true },
+  chatId: { type: String, default: '1418347247' },
+  senderName: { type: String, default: '' },
+  customBotToken: { type: String, default: '' },
   updatedAt: { type: Date, default: Date.now }
 });
-const WhatsAppAuth = mongoose.models.WhatsAppAuth || mongoose.model('WhatsAppAuth', whatsAppAuthSchema);
+const TelegramConfig = mongoose.models.TelegramConfig || mongoose.model('TelegramConfig', telegramConfigSchema);
 
-// Scheduled Photo / Video / Text -> WhatsApp Delivery Queue (Atomic single-fire lock)
-const whatsAppScheduleSchema = new mongoose.Schema({
+// Scheduled Photo / Video / Text -> Telegram Personal DM Delivery Queue (Atomic single-fire lock)
+const telegramScheduleSchema = new mongoose.Schema({
   userEmail: { type: String, default: MASTER_EMAIL, index: true },
   type: { type: String, enum: ['camera', 'upload', 'text'], default: 'camera' },
   text: { type: String, default: '' },
   mediaBase64: { type: String, default: '' },
   mediaMime: { type: String, default: '' },
   mediaName: { type: String, default: '' },
-  targetPhone: { type: String, default: '' },
+  targetChatId: { type: String, default: '' },
+  senderName: { type: String, default: '' },
   scheduleType: { type: String, enum: ['every_min', 'every_hour', 'every_day', 'manual'], required: true },
   sendMode: { type: String, enum: ['once', 'repeat'], default: 'once' },
   nextRunAt: { type: Date, required: true, index: true },
@@ -154,10 +156,9 @@ const whatsAppScheduleSchema = new mongoose.Schema({
   lastError: { type: String, default: '' },
   createdAt: { type: Date, default: Date.now }
 });
-const WhatsAppSchedule = mongoose.models.WhatsAppSchedule || mongoose.model('WhatsAppSchedule', whatsAppScheduleSchema);
+const TelegramSchedule = mongoose.models.TelegramSchedule || mongoose.model('TelegramSchedule', telegramScheduleSchema);
 
-const { initWhatsAppBridge } = require('./services/whatsappBridge');
-const whatsappBridge = initWhatsAppBridge({ mongoose, WhatsAppAuth, io });
+const { getBotInfo, updateBotDisplayName, sendTelegramPersonalMessage } = require('./services/telegramSender');
 
 // Initialize WebPush with persistent VAPID keys
 const webpush = require('web-push');
@@ -1770,35 +1771,97 @@ setInterval(async () => {
 }, 30000);
 
 // =========================================================================
-// WHATSAPP WEB BRIDGE & SCHEDULED PHOTO / TEXT DISPATCHER (100% Free & Safe)
+// TELEGRAM PERSONAL SCHEDULED PHOTO / VIDEO / TEXT DISPATCHER (Safe & Free)
 // =========================================================================
 app.get('/api/health', (req, res) => {
   return res.json({
     ok: true,
     uptime: Math.round(process.uptime()),
     dbReady: mongoose.connection.readyState === 1,
-    whatsapp: whatsappBridge.getStatus()
+    telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN)
   });
 });
 
-app.get('/api/whatsapp/status', (req, res) => {
-  return res.json({ success: true, ...whatsappBridge.getStatus() });
-});
+async function resolveTelegramSettings(userEmail) {
+  const email = canonicalEmail(userEmail || MASTER_EMAIL);
+  let cfg = null;
+  if (mongoose.connection.readyState === 1) {
+    cfg = await TelegramConfig.findOne({ userEmail: email }).lean();
+  }
+  const userDoc = mongoose.connection.readyState === 1
+    ? await User.findOne({ email }).lean().catch(() => null)
+    : null;
 
-app.post('/api/whatsapp/connect', async (req, res) => {
+  const botToken = (cfg?.customBotToken || process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = String(cfg?.chatId || userDoc?.telegramChatId || '1418347247').trim();
+  const senderName = String(cfg?.senderName || '').trim();
+  return { email, botToken, chatId, senderName, usingCustomToken: Boolean(cfg?.customBotToken) };
+}
+
+app.get('/api/telegram/config', async (req, res) => {
   try {
-    const forceNewQr = Boolean(req.body?.forceNewQr);
-    const st = await whatsappBridge.connect({ forceNewQr });
-    return res.json({ success: true, ...st });
+    const settings = await resolveTelegramSettings(req.query.email);
+    const botInfo = settings.botToken ? await getBotInfo(settings.botToken) : null;
+    return res.json({
+      success: true,
+      connected: Boolean(settings.botToken && settings.chatId && botInfo),
+      chatId: settings.chatId,
+      senderName: settings.senderName,
+      usingCustomToken: settings.usingCustomToken,
+      botName: botInfo?.firstName || '',
+      botUsername: botInfo?.username || ''
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post('/api/whatsapp/logout', async (req, res) => {
+app.post('/api/telegram/config', async (req, res) => {
   try {
-    const st = await whatsappBridge.logout();
-    return res.json({ success: true, ...st });
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ success: false, error: 'Database connecting. Please retry.' });
+    }
+    const email = canonicalEmail(req.body?.email || MASTER_EMAIL);
+    const chatId = String(req.body?.chatId || '').trim();
+    const senderName = String(req.body?.senderName || '').trim();
+    const customBotToken = req.body?.customBotToken !== undefined ? String(req.body.customBotToken).trim() : undefined;
+
+    const existing = await TelegramConfig.findOne({ userEmail: email });
+    const nextToken = customBotToken !== undefined ? customBotToken : (existing?.customBotToken || '');
+    const effectiveToken = nextToken || process.env.TELEGRAM_BOT_TOKEN || '';
+
+    if (effectiveToken && senderName) {
+      try {
+        await updateBotDisplayName(effectiveToken, senderName);
+      } catch (nameErr) {
+        console.warn('[Telegram setMyName notice]:', nameErr.message);
+      }
+    }
+
+    const updated = await TelegramConfig.findOneAndUpdate(
+      { userEmail: email },
+      {
+        $set: {
+          userEmail: email,
+          ...(chatId ? { chatId } : {}),
+          senderName,
+          ...(customBotToken !== undefined ? { customBotToken } : {}),
+          updatedAt: new Date()
+        }
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    const botInfo = effectiveToken ? await getBotInfo(effectiveToken) : null;
+    return res.json({
+      success: true,
+      connected: Boolean(effectiveToken && (updated.chatId || '1418347247') && botInfo),
+      chatId: updated.chatId || '1418347247',
+      senderName: updated.senderName || '',
+      usingCustomToken: Boolean(updated.customBotToken),
+      botName: botInfo?.firstName || '',
+      botUsername: botInfo?.username || ''
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1816,13 +1879,13 @@ function computeNextRunDate(scheduleType, manualRunAt) {
   return new Date(nowMs + 60 * 1000);
 }
 
-app.get('/api/whatsapp/schedules', async (req, res) => {
+app.get('/api/telegram/schedules', async (req, res) => {
   try {
     if (mongoose.connection.readyState !== 1) {
       return res.json({ success: true, items: [] });
     }
     const email = canonicalEmail(req.query.email || MASTER_EMAIL);
-    const items = await WhatsAppSchedule.find({ userEmail: email })
+    const items = await TelegramSchedule.find({ userEmail: email })
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
@@ -1832,7 +1895,7 @@ app.get('/api/whatsapp/schedules', async (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/schedule', async (req, res) => {
+app.post('/api/telegram/schedule', async (req, res) => {
   try {
     if (mongoose.connection.readyState !== 1) {
       return res.status(503).json({ success: false, error: 'Database connecting. Please retry in a second.' });
@@ -1844,7 +1907,8 @@ app.post('/api/whatsapp/schedule', async (req, res) => {
       mediaBase64 = '',
       mediaMime = '',
       mediaName = '',
-      targetPhone = '',
+      targetChatId = '',
+      senderName = '',
       scheduleType = 'manual',
       sendMode = 'once',
       manualRunAt = null,
@@ -1863,38 +1927,42 @@ app.post('/api/whatsapp/schedule', async (req, res) => {
     const effectiveMode = scheduleType === 'manual' ? 'once' : (sendMode === 'repeat' ? 'repeat' : 'once');
     const nextRunAt = sendImmediately ? new Date() : computeNextRunDate(scheduleType, manualRunAt);
 
-    const doc = await WhatsAppSchedule.create({
+    const doc = await TelegramSchedule.create({
       userEmail: cleanEmail,
       type,
       text: String(text || '').trim(),
       mediaBase64: mediaBase64 || '',
       mediaMime: mediaMime || '',
       mediaName: mediaName || '',
-      targetPhone: String(targetPhone || '').replace(/[^0-9+]/g, ''),
+      targetChatId: String(targetChatId || '').trim(),
+      senderName: String(senderName || '').trim(),
       scheduleType,
       sendMode: effectiveMode,
       nextRunAt,
       status: 'pending'
     });
 
-    io.emit('whatsapp_schedule_updated', { action: 'created', id: doc._id });
+    io.emit('telegram_schedule_updated', { action: 'created', id: doc._id });
     return res.json({ success: true, item: doc });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post('/api/whatsapp/schedule/:id/send-now', async (req, res) => {
+app.post('/api/telegram/schedule/:id/send-now', async (req, res) => {
   try {
-    const job = await WhatsAppSchedule.findById(req.params.id);
+    const job = await TelegramSchedule.findById(req.params.id);
     if (!job) return res.status(404).json({ success: false, error: 'Scheduled item not found.' });
 
-    const delivery = await whatsappBridge.sendScheduledMessage({
-      targetPhone: job.targetPhone,
+    const settings = await resolveTelegramSettings(job.userEmail);
+    await sendTelegramPersonalMessage({
+      botToken: settings.botToken,
+      chatId: job.targetChatId || settings.chatId,
       text: job.text,
       mediaBase64: job.mediaBase64,
       mediaMime: job.mediaMime,
-      mediaName: job.mediaName
+      mediaName: job.mediaName,
+      senderName: job.senderName || settings.senderName
     });
 
     job.sentCount = (job.sentCount || 0) + 1;
@@ -1907,43 +1975,39 @@ app.post('/api/whatsapp/schedule/:id/send-now', async (req, res) => {
       job.status = 'pending';
     }
     await job.save();
-    io.emit('whatsapp_schedule_updated', { action: 'sent', id: job._id });
-    return res.json({ success: true, delivery, item: job });
+    io.emit('telegram_schedule_updated', { action: 'sent', id: job._id });
+    return res.json({ success: true, item: job });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.delete('/api/whatsapp/schedule/:id', async (req, res) => {
+app.delete('/api/telegram/schedule/:id', async (req, res) => {
   try {
-    await WhatsAppSchedule.findByIdAndDelete(req.params.id);
-    io.emit('whatsapp_schedule_updated', { action: 'deleted', id: req.params.id });
+    await TelegramSchedule.findByIdAndDelete(req.params.id);
+    io.emit('telegram_schedule_updated', { action: 'deleted', id: req.params.id });
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Atomic 10-second WhatsApp Schedule Dispatcher (Prevents duplicates & paces safely)
-let waTickerRunning = false;
+// Atomic 10-second Telegram Personal Message Dispatcher (Prevents duplicates)
+let tgTickerRunning = false;
 setInterval(async () => {
-  if (waTickerRunning) return;
+  if (tgTickerRunning) return;
   if (mongoose.connection.readyState !== 1) return;
-  if (!whatsappBridge.isConnected()) return;
 
-  waTickerRunning = true;
+  tgTickerRunning = true;
   try {
     const now = new Date();
-    // Recover stale 'processing' locks older than 2 minutes (e.g., server restarted mid-send)
-    await WhatsAppSchedule.updateMany(
+    await TelegramSchedule.updateMany(
       { status: 'processing', lockedAt: { $lt: new Date(now.getTime() - 120000) } },
       { $set: { status: 'pending', lockedAt: null } }
     );
 
-    // Process up to 5 due items per tick with safe 1.8s spacing
     for (let i = 0; i < 5; i++) {
-      if (!whatsappBridge.isConnected()) break;
-      const job = await WhatsAppSchedule.findOneAndUpdate(
+      const job = await TelegramSchedule.findOneAndUpdate(
         { status: 'pending', nextRunAt: { $lte: now } },
         { $set: { status: 'processing', lockedAt: new Date() } },
         { sort: { nextRunAt: 1 }, returnDocument: 'after' }
@@ -1951,17 +2015,20 @@ setInterval(async () => {
       if (!job) break;
 
       try {
-        await whatsappBridge.sendScheduledMessage({
-          targetPhone: job.targetPhone,
+        const settings = await resolveTelegramSettings(job.userEmail);
+        await sendTelegramPersonalMessage({
+          botToken: settings.botToken,
+          chatId: job.targetChatId || settings.chatId,
           text: job.text,
           mediaBase64: job.mediaBase64,
           mediaMime: job.mediaMime,
-          mediaName: job.mediaName
+          mediaName: job.mediaName,
+          senderName: job.senderName || settings.senderName
         });
 
         const sentAt = new Date();
         const isOneTime = job.sendMode === 'once' || job.scheduleType === 'manual';
-        await WhatsAppSchedule.updateOne(
+        await TelegramSchedule.updateOne(
           { _id: job._id },
           {
             $set: {
@@ -1974,36 +2041,11 @@ setInterval(async () => {
             $inc: { sentCount: 1 }
           }
         );
-        console.log(`[WhatsApp Scheduler] Dispatched job ${job._id} (${job.scheduleType}, mode=${job.sendMode})`);
-        io.emit('whatsapp_schedule_updated', { action: 'sent', id: job._id });
-
-        // Also send Phone Web Push + In-App Watcher Alert so you get a real notification sound/banner
-        // (WhatsApp "Message Yourself" arrives silently without a phone notification)
-        const reminderLabel = job.text || job.mediaName || 'Photo / Media Reminder';
-        const timeStrIST = sentAt.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit' });
-        await sendPushToUser(job.userEmail || MASTER_EMAIL, {
-          title: `⏰ Reminder & WhatsApp Alert: ${reminderLabel.slice(0, 48)}`,
-          body: `Saved to WhatsApp at ${timeStrIST} IST. Tap to open & play alert.`,
-          icon: '/icon-192.png',
-          badge: '/icon-192.png',
-          vibrate: [300, 100, 300, 100, 300],
-          url: `/?reminder=${encodeURIComponent(reminderLabel)}&time=${encodeURIComponent(timeStrIST)}`,
-          tag: `shadow-wa-reminder-${job._id}`,
-          task: reminderLabel,
-          time: timeStrIST
-        }).catch(() => {});
-
-        const targetRooms = Array.from(new Set([canonicalEmail(job.userEmail || MASTER_EMAIL).toLowerCase(), ...KNOWN_USER_ALIASES.map(a => a.toLowerCase())]));
-        for (const roomEmail of targetRooms) {
-          io.to(`user:${roomEmail}`).emit('reminder_triggered', {
-            task: reminderLabel,
-            time: timeStrIST,
-            completed: true
-          });
-        }
+        console.log(`[Telegram Schedule Dispatcher] Sent personal message job ${job._id} (${job.scheduleType}, mode=${job.sendMode})`);
+        io.emit('telegram_schedule_updated', { action: 'sent', id: job._id });
       } catch (sendErr) {
-        console.warn(`[WhatsApp Scheduler] Send error for job ${job._id}:`, sendErr.message);
-        await WhatsAppSchedule.updateOne(
+        console.warn(`[Telegram Schedule Dispatcher] Error for job ${job._id}:`, sendErr.message);
+        await TelegramSchedule.updateOne(
           { _id: job._id },
           {
             $set: {
@@ -2013,15 +2055,15 @@ setInterval(async () => {
             }
           }
         );
-        io.emit('whatsapp_schedule_updated', { action: 'failed', id: job._id });
+        io.emit('telegram_schedule_updated', { action: 'failed', id: job._id });
       }
 
-      await new Promise((r) => setTimeout(r, 1800));
+      await new Promise((r) => setTimeout(r, 1200));
     }
   } catch (err) {
-    console.warn('[WhatsApp Scheduler Loop Error]:', err.message);
+    console.warn('[Telegram Schedule Loop Error]:', err.message);
   } finally {
-    waTickerRunning = false;
+    tgTickerRunning = false;
   }
 }, 10000);
 
