@@ -1976,6 +1976,31 @@ setInterval(async () => {
         );
         console.log(`[WhatsApp Scheduler] Dispatched job ${job._id} (${job.scheduleType}, mode=${job.sendMode})`);
         io.emit('whatsapp_schedule_updated', { action: 'sent', id: job._id });
+
+        // Also send Phone Web Push + In-App Watcher Alert so you get a real notification sound/banner
+        // (WhatsApp "Message Yourself" arrives silently without a phone notification)
+        const reminderLabel = job.text || job.mediaName || 'Photo / Media Reminder';
+        const timeStrIST = sentAt.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit' });
+        await sendPushToUser(job.userEmail || MASTER_EMAIL, {
+          title: `⏰ Reminder & WhatsApp Alert: ${reminderLabel.slice(0, 48)}`,
+          body: `Saved to WhatsApp at ${timeStrIST} IST. Tap to open & play alert.`,
+          icon: '/icon-192.png',
+          badge: '/icon-192.png',
+          vibrate: [300, 100, 300, 100, 300],
+          url: `/?reminder=${encodeURIComponent(reminderLabel)}&time=${encodeURIComponent(timeStrIST)}`,
+          tag: `shadow-wa-reminder-${job._id}`,
+          task: reminderLabel,
+          time: timeStrIST
+        }).catch(() => {});
+
+        const targetRooms = Array.from(new Set([canonicalEmail(job.userEmail || MASTER_EMAIL).toLowerCase(), ...KNOWN_USER_ALIASES.map(a => a.toLowerCase())]));
+        for (const roomEmail of targetRooms) {
+          io.to(`user:${roomEmail}`).emit('reminder_triggered', {
+            task: reminderLabel,
+            time: timeStrIST,
+            completed: true
+          });
+        }
       } catch (sendErr) {
         console.warn(`[WhatsApp Scheduler] Send error for job ${job._id}:`, sendErr.message);
         await WhatsAppSchedule.updateOne(

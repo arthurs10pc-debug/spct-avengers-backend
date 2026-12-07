@@ -239,7 +239,7 @@ function initWhatsAppBridge({ mongoose, WhatsAppAuth, io }) {
         auth: state,
         printQRInTerminal: false,
         logger: pino({ level: 'silent' }),
-        browser: Browsers.ubuntu('Shadow Dashboard'),
+        browser: ['Shadow OS Cloud', 'Chrome', '1.0.0'],
         markOnlineOnConnect: false, // Safer: stays quiet and does not override phone's online status
         syncFullHistory: false,     // Faster & much lighter memory on Render
         connectTimeoutMs: 45000,
