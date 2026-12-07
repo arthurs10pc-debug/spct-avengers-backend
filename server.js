@@ -149,9 +149,12 @@ const telegramScheduleSchema = new mongoose.Schema({
   scheduleType: { type: String, enum: ['every_min', 'every_hour', 'every_day', 'manual'], required: true },
   sendMode: { type: String, enum: ['once', 'repeat'], default: 'once' },
   nextRunAt: { type: Date, required: true, index: true },
-  status: { type: String, enum: ['pending', 'processing', 'sent', 'failed'], default: 'pending', index: true },
+  status: { type: String, enum: ['pending', 'processing', 'sent', 'done', 'failed'], default: 'pending', index: true },
   lockedAt: { type: Date, default: null },
   sentCount: { type: Number, default: 0 },
+  consecutiveErrors: { type: Number, default: 0 },
+  telegramMessageIds: { type: [Number], default: [] },
+  doneAt: { type: Date, default: null },
   lastSentAt: { type: Date, default: null },
   lastError: { type: String, default: '' },
   createdAt: { type: Date, default: Date.now }
@@ -1933,6 +1936,7 @@ app.get('/api/telegram/schedules', async (req, res) => {
       total: items.length,
       pending: items.filter((i) => i.status === 'pending' || i.status === 'processing').length,
       sent: items.filter((i) => i.status === 'sent').length,
+      done: items.filter((i) => i.status === 'done').length,
       failed: items.filter((i) => i.status === 'failed').length
     };
     return res.json({ success: true, items, summary });
@@ -2006,7 +2010,7 @@ app.post('/api/telegram/schedule/:id/send-now', async (req, res) => {
 
     const settings = await resolveTelegramSettings(job.userEmail);
     const numericChatId = await resolveNumericChatId(job.targetChatId || settings.chatId, settings.botToken);
-    await sendTelegramPersonalMessage({
+    const tgResult = await sendTelegramPersonalMessage({
       botToken: settings.botToken,
       chatId: numericChatId,
       text: job.text,
@@ -2017,8 +2021,12 @@ app.post('/api/telegram/schedule/:id/send-now', async (req, res) => {
     });
 
     job.sentCount = (job.sentCount || 0) + 1;
+    job.consecutiveErrors = 0;
     job.lastSentAt = new Date();
     job.lastError = '';
+    if (tgResult?.message_id) {
+      job.telegramMessageIds = [...(job.telegramMessageIds || []), tgResult.message_id].slice(-50);
+    }
     if (job.sendMode === 'once' || job.scheduleType === 'manual') {
       job.status = 'sent';
     } else {
@@ -2028,6 +2036,21 @@ app.post('/api/telegram/schedule/:id/send-now', async (req, res) => {
     await job.save();
     io.emit('telegram_schedule_updated', { action: 'sent', id: job._id });
     return res.json({ success: true, item: job });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/telegram/schedule/:id/done', async (req, res) => {
+  try {
+    const updated = await TelegramSchedule.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status: 'done', doneAt: new Date(), lockedAt: null, lastError: '' } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) return res.status(404).json({ success: false, error: 'Scheduled item not found.' });
+    io.emit('telegram_schedule_updated', { action: 'done', id: updated._id });
+    return res.json({ success: true, item: updated });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -2068,7 +2091,7 @@ setInterval(async () => {
       try {
         const settings = await resolveTelegramSettings(job.userEmail);
         const numericChatId = await resolveNumericChatId(job.targetChatId || settings.chatId, settings.botToken);
-        await sendTelegramPersonalMessage({
+        const tgResult = await sendTelegramPersonalMessage({
           botToken: settings.botToken,
           chatId: numericChatId,
           text: job.text,
@@ -2080,34 +2103,42 @@ setInterval(async () => {
 
         const sentAt = new Date();
         const isOneTime = job.sendMode === 'once' || job.scheduleType === 'manual';
-        await TelegramSchedule.updateOne(
-          { _id: job._id },
-          {
-            $set: {
-              status: isOneTime ? 'sent' : 'pending',
-              nextRunAt: isOneTime ? job.nextRunAt : computeNextRunDate(job.scheduleType),
-              lockedAt: null,
-              lastSentAt: sentAt,
-              lastError: ''
-            },
-            $inc: { sentCount: 1 }
-          }
-        );
+        const updatePayload = {
+          $set: {
+            status: isOneTime ? 'sent' : 'pending',
+            nextRunAt: isOneTime ? job.nextRunAt : computeNextRunDate(job.scheduleType),
+            lockedAt: null,
+            lastSentAt: sentAt,
+            consecutiveErrors: 0,
+            lastError: ''
+          },
+          $inc: { sentCount: 1 }
+        };
+        if (tgResult?.message_id) {
+          updatePayload.$push = { telegramMessageIds: { $each: [tgResult.message_id], $slice: -50 } };
+        }
+        await TelegramSchedule.updateOne({ _id: job._id }, updatePayload);
         console.log(`[Telegram Schedule Dispatcher] Sent personal message job ${job._id} (${job.scheduleType}, mode=${job.sendMode})`);
         io.emit('telegram_schedule_updated', { action: 'sent', id: job._id });
       } catch (sendErr) {
         console.warn(`[Telegram Schedule Dispatcher] Error for job ${job._id}:`, sendErr.message);
+        const nextErrors = (job.consecutiveErrors || 0) + 1;
+        const isRepeat = job.sendMode === 'repeat';
+        // Never kill repeating jobs on transient network glitches ('fetch failed'); retry in 30s!
+        const shouldRetry = isRepeat || nextErrors < 5;
         await TelegramSchedule.updateOne(
           { _id: job._id },
           {
             $set: {
-              status: 'failed',
+              status: shouldRetry ? 'pending' : 'failed',
+              nextRunAt: shouldRetry ? new Date(Date.now() + 30 * 1000) : job.nextRunAt,
               lockedAt: null,
+              consecutiveErrors: nextErrors,
               lastError: sendErr.message
             }
           }
         );
-        io.emit('telegram_schedule_updated', { action: 'failed', id: job._id });
+        io.emit('telegram_schedule_updated', { action: shouldRetry ? 'retry' : 'failed', id: job._id });
       }
 
       await new Promise((r) => setTimeout(r, 1200));
@@ -2118,6 +2149,79 @@ setInterval(async () => {
     tgTickerRunning = false;
   }
 }, 10000);
+
+// Lightweight "Done" Reply Listener (Stops repeating schedules when user replies "Done" in Telegram)
+const tgReplyOffsets = new Map();
+let tgReplyPolling = false;
+setInterval(async () => {
+  if (tgReplyPolling) return;
+  if (mongoose.connection.readyState !== 1) return;
+  tgReplyPolling = true;
+  try {
+    const tokens = new Set();
+    if (process.env.TELEGRAM_BOT_TOKEN) tokens.add(process.env.TELEGRAM_BOT_TOKEN.trim());
+    const cfgs = await TelegramConfig.find({ customBotToken: { $exists: true, $ne: '' } }).lean().catch(() => []);
+    cfgs.forEach((c) => { if (c.customBotToken) tokens.add(c.customBotToken.trim()); });
+
+    for (const token of tokens) {
+      try {
+        const offset = tgReplyOffsets.get(token) || 0;
+        const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=0&allowed_updates=${encodeURIComponent('["message"]')}`, {
+          signal: AbortSignal.timeout(10000)
+        });
+        const data = await res.json();
+        if (!data?.ok || !Array.isArray(data.result) || data.result.length === 0) continue;
+
+        let maxId = offset;
+        for (const upd of data.result) {
+          maxId = Math.max(maxId, upd.update_id + 1);
+          const msg = upd.message;
+          if (!msg || !msg.text) continue;
+
+          const txt = msg.text.trim().toLowerCase();
+          const isDoneCmd = txt === 'done' || txt === '/done' || txt === 'stop' || txt === '✅' || txt.startsWith('done ');
+          if (!isDoneCmd) continue;
+
+          const chatIdStr = String(msg.chat?.id || '');
+          const replyToMsgId = msg.reply_to_message?.message_id;
+          let targetJob = null;
+
+          if (replyToMsgId) {
+            targetJob = await TelegramSchedule.findOneAndUpdate(
+              { telegramMessageIds: replyToMsgId, status: { $ne: 'done' } },
+              { $set: { status: 'done', doneAt: new Date(), lockedAt: null, lastError: '' } },
+              { returnDocument: 'after' }
+            );
+          }
+
+          if (!targetJob && chatIdStr) {
+            targetJob = await TelegramSchedule.findOneAndUpdate(
+              {
+                $or: [{ targetChatId: chatIdStr }, { targetChatId: '' }],
+                status: { $in: ['pending', 'processing', 'sent'] }
+              },
+              { $set: { status: 'done', doneAt: new Date(), lockedAt: null, lastError: '' } },
+              { sort: { lastSentAt: -1, createdAt: -1 }, returnDocument: 'after' }
+            );
+          }
+
+          if (targetJob) {
+            console.log(`[Telegram Done Reply] Marked job ${targetJob._id} as DONE via Telegram reply.`);
+            io.emit('telegram_schedule_updated', { action: 'done', id: targetJob._id });
+            await sendTelegramPersonalMessage({
+              botToken: token,
+              chatId: chatIdStr,
+              text: `✅ Marked as Done & stopped!\n"${(targetJob.text || targetJob.mediaName || 'Reminder').slice(0, 60)}" moved to Done History.`
+            }).catch(() => {});
+          }
+        }
+        tgReplyOffsets.set(token, maxId);
+      } catch {}
+    }
+  } catch {} finally {
+    tgReplyPolling = false;
+  }
+}, 5000);
 
 const PORT = process.env.PORT || 5001;
 server.listen(PORT, () => {

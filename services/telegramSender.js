@@ -6,19 +6,34 @@ async function callTelegramApi(botToken, method, body, isFormData = false) {
     throw new Error('Telegram Bot Token is not configured on the server.');
   }
 
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    ...(isFormData ? { body } : {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    })
-  });
+  let lastNetworkErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(25000),
+        ...(isFormData ? { body } : {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+      });
 
-  const data = await res.json().catch(() => ({ ok: false, description: 'Invalid Telegram API response' }));
-  if (!data.ok) {
-    throw new Error(data.description || `Telegram API error (${method})`);
+      const data = await res.json().catch(() => ({ ok: false, description: 'Invalid Telegram API response' }));
+      if (!data.ok) {
+        throw new Error(data.description || `Telegram API error (${method})`);
+      }
+      return data.result;
+    } catch (err) {
+      lastNetworkErr = err;
+      const isTransient = err.name === 'TimeoutError' || /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR/i.test(err.message || '');
+      if (attempt === 1 && isTransient) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      throw err;
+    }
   }
-  return data.result;
+  throw lastNetworkErr || new Error('Telegram API failed');
 }
 
 async function getBotInfo(botToken) {
