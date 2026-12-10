@@ -1785,6 +1785,70 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Safe CORS-free Image Fetcher for Google / Online Drag-and-Drop -> Custom JPG Renamer
+app.get('/api/tools/fetch-image', async (req, res) => {
+  try {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) return res.status(400).json({ success: false, error: 'Image URL is required.' });
+
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ success: false, error: 'Invalid image URL.' });
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return res.status(400).json({ success: false, error: 'Only HTTP/HTTPS image URLs are allowed.' });
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)
+    ) {
+      return res.status(403).json({ success: false, error: 'Private network URLs are not allowed.' });
+    }
+
+    const imgRes = await fetch(parsed.toString(), {
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
+      }
+    });
+
+    if (!imgRes.ok) {
+      return res.status(502).json({ success: false, error: `Could not fetch image (HTTP ${imgRes.status}).` });
+    }
+
+    const contentType = (imgRes.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      return res.status(400).json({ success: false, error: 'URL did not return an image.' });
+    }
+
+    const arrBuf = await imgRes.arrayBuffer();
+    if (arrBuf.byteLength > 15 * 1024 * 1024) {
+      return res.status(413).json({ success: false, error: 'Image exceeds 15 MB limit.' });
+    }
+
+    const base64 = Buffer.from(arrBuf).toString('base64');
+    return res.json({
+      success: true,
+      mime: contentType.split(';')[0],
+      dataUrl: `data:${contentType.split(';')[0]};base64,${base64}`
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Image fetch failed' });
+  }
+});
+
 async function resolveNumericChatId(rawChatId, botToken, fallbackUserDoc = null) {
   const raw = String(rawChatId || '').trim();
   if (/^-?\d+$/.test(raw)) return raw;
